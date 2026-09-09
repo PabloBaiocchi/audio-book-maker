@@ -10,7 +10,7 @@ Convert EPUB chapters into a chaptered M4B locally with Kokoro. Use `audiobook.p
 - Use `audiobook.py` for Kokoro rendering. Never use `render_chapter.py` for a full book; it is an unsafe legacy comparison script.
 - `render_chatterbox.py` is comparison-only. `audiobook.py` does not support Chatterbox.
 - Do not start a full-book render until the user has approved the engine, voice, chapter scope, and spoken-title choice.
-- Never delete `out/runs/` or its `_unit-cache` during recovery. Those files contain completed synthesis.
+- Never delete `out/work/runs/` or its `_unit-cache` during recovery. Those files contain completed synthesis.
 - Resume by rerunning the exact command. Do not alter voice, language, speed, title behavior, model repository, device, or chapter order unless a new immutable plan is intended.
 - Never write directly over checkpoint files or published M4Bs. Let `audiobook.py` perform atomic publication.
 
@@ -26,6 +26,16 @@ ffprobe
 ```
 
 The implemented engine is Kokoro with mono 24 kHz float-WAV checkpoints and a single final AAC encode.
+## Output layout
+
+```text
+out/
+├── books/  # finished audiobooks for the user
+└── work/   # checkpoints, caches, smoke renders, prompts and intermediate files
+```
+
+Keep human-facing M4Bs in `out/books/`. Put everything an operator does not normally need to inspect under `out/work/`.
+
 
 ## Smoke render
 
@@ -41,11 +51,40 @@ Render section index 9 without a separately spoken title:
   --speed 1.0 \
   --no-title \
   --resume \
-  --runs-dir out/smoke-runs \
-  --output out/resume-smoke.m4b
+  --runs-dir out/work/smoke-runs \
+  --output out/work/resume-smoke.m4b
 ```
 
 Run the same command again to verify recovery. The second run must report `REUSE` for all units, the chapter, the final M4B, and the published output; it must not report `SYNTH`.
+
+## Non-English books
+
+`--lang` selects the Kokoro language code and, with it, the voice family: `e` = Spanish (`ef_dora`, `em_alex`, `em_santa`). For any non-English `--lang`, `audiobook.py` switches off abogen's English-only rewrites (number, currency, title, contraction and footnote handling — the last one eats the digit in units such as `m2`) and runs a language pre-normalizer instead.
+
+`--espeak-language` overrides the espeak-ng voice behind the G2P; Kokoro maps `e` to peninsular `es`. Use `es-419` for Latin American Spanish (seseo and yeísmo: *sero*, *por siento*, *novijos*). The override is part of the engine identity, so it is frozen into the plan and a resume can never switch dialect.
+
+Spanish pre-normalization (`normalize_spanish`) speaks figures and units instead of leaving them to espeak, which reads `1.635` as *uno punto seiscientos* and `0,75 kg/a/d` as *sero, setenta y sinco kilogramo barra a barra de*. Extend `SPANISH_UNITS` and `SPANISH_ABBREVIATIONS` when a book uses units they do not cover.
+
+Voice audition (one section each, published under `out/work/`):
+
+```bash
+for v in ef_dora em_alex em_santa; do
+  .venv/bin/python audiobook.py render \
+    "books/Recria y engorde de bovinos.epub" \
+    --chapters 0 \
+    --engine kokoro \
+    --voice "$v" \
+    --lang e \
+    --espeak-language es-419 \
+    --speed 1.0 \
+    --no-title \
+    --resume \
+    --runs-dir out/work/smoke-runs \
+    --output "out/work/voz-$v.m4b"
+done
+```
+
+Use `--no-title` for these EPUBs: the extractor already emits the section heading as the first spoken chunk, so a spoken title says it twice.
 
 ## Full-book render
 
@@ -65,7 +104,7 @@ After explicit user approval, render the 26 core chapters, EPUB indices 9–34:
 Default output:
 
 ```text
-out/The Prince - Niccolo Machiavelli.m4b
+out/books/The Prince - Niccolo Machiavelli.m4b
 ```
 
 Omit spoken chapter titles only when explicitly requested by adding `--no-title`. Chapter order follows the order supplied to `--chapters`; changing it creates a different plan.
@@ -103,14 +142,14 @@ Inspect streams, chapters, duration, and metadata:
 ffprobe -v error \
   -show_entries 'format=duration:format_tags=title,artist:stream=codec_name,codec_type,sample_rate,channels:chapter=start_time,end_time:chapter_tags=title' \
   -of json \
-  'out/The Prince - Niccolo Machiavelli.m4b'
+  'out/books/The Prince - Niccolo Machiavelli.m4b'
 ```
 
 Require one AAC audio stream, mono 24 kHz audio, 26 ordered chapters for the default scope, chapter 1 starting at zero, correct title/author, and an attached cover image. Then fully decode the audio:
 
 ```bash
 ffmpeg -v error \
-  -i 'out/The Prince - Niccolo Machiavelli.m4b' \
+  -i 'out/books/The Prince - Niccolo Machiavelli.m4b' \
   -map 0:a:0 \
   -f null -
 ```

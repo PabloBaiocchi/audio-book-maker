@@ -1,6 +1,15 @@
-# Local books and generated media/checkpoints
-books/
-out/
+# Local book inputs: retain the directory, ignore its contents
+books/*
+!books/.gitkeep
+
+# Generated output: retain the public/work layout, ignore its contents
+out/*
+!out/books/
+!out/work/
+out/books/*
+!out/books/.gitkeep
+out/work/*
+!out/work/.gitkeep
 
 # Python environments and bytecode
 .venv/
@@ -26,8 +35,21 @@ dist/
 .env.*
 !.env.example
 
+# Logs and temp
+*.log
+*.tmp
+tmp/
+.cache/
+
 # Editors and operating systems
 .DS_Store
+._*
+.AppleDouble
+.LSOverride
+.Spotlight-V100
+.Trashes
+Thumbs.db
+Desktop.ini
 .idea/
 .vscode/
 *.swp

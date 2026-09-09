@@ -130,26 +130,155 @@ def parse_chapters(specification: str) -> list[int]:
     return values
 
 
-def spoken_title(title: str) -> str:
+# Kokoro language codes whose text is English. Everything else needs the
+# English-only rewrites switched off: abogen speaks numbers, currency, titles
+# and contractions as English words, and its footnote stripper eats the digit
+# in units like "m2". espeak-ng already reads numerals in the target language.
+ENGLISH_LANGS = frozenset({"a", "b"})
+ENGLISH_ONLY_NORMALIZATION = (
+    "numbers",
+    "currency",
+    "titles",
+    "footnotes",
+    "phoneme_hints",
+    "slang",
+    "apostrophe",
+    "contraction",
+)
+CHAPTER_WORD = {"e": "Capítulo", "f": "Chapitre", "i": "Capitolo", "p": "Capítulo"}
+
+# Spanish numerals and units, spoken.
+#
+# Neither abogen nor espeak reads Spanish figures correctly on its own: abogen
+# speaks them as English words, and espeak treats "1.635" as "uno punto
+# seiscientos…" and "0,75" as two numbers split by a pause. Units fare worse —
+# "2 m2" becomes "eme dos" and "0,75 kg/a/d" becomes "kilogramo barra a barra
+# de". Technical prose is mostly figures, so both are expanded to words here,
+# before any other normalization runs.
+#
+# Longest key first: "kg/a/d" must win over "kg". A unit is only expanded when
+# a number introduces it, so prose words are never touched.
+SPANISH_UNITS = [
+    ("kg/a/día", "kilos por animal por día"),
+    ("kg/a/d", "kilos por animal por día"),
+    ("kg MS/kg PV", "kilos de materia seca por kilo de peso vivo"),
+    ("kg N/ha", "kilos de nitrógeno por hectárea"),
+    ("kg PV/ha", "kilos de peso vivo por hectárea"),
+    ("kg PV", "kilos de peso vivo"),
+    ("kg MS/d", "kilos de materia seca por día"),
+    ("kg MS", "kilos de materia seca"),
+    ("kg/ha", "kilos por hectárea"),
+    ("kg/d", "kilos por día"),
+    ("novillos/ha", "novillos por hectárea"),
+    ("animales/ha", "animales por hectárea"),
+    ("UG/ha", "unidades ganaderas por hectárea"),
+    ("USD/animal", "dólares por animal"),
+    ("USD", "dólares"),
+    ("% PV", "por ciento del peso vivo"),
+    ("% PC", "por ciento de proteína cruda"),
+    ("% MS", "por ciento de materia seca"),
+    ("% FDN", "por ciento de fibra detergente neutro"),
+    ("% FDA", "por ciento de fibra detergente ácido"),
+    ("% HR", "por ciento de humedad relativa"),
+    ("x/día", "veces por día"),
+    ("Mcal", "megacalorías"),
+    ("MJ", "megajulios"),
+    ("°C", "grados"),
+    ("m2", "metros cuadrados"),
+    ("m3", "metros cúbicos"),
+    ("cm", "centímetros"),
+    ("mm", "milímetros"),
+    ("kg", "kilos"),
+    ("ha", "hectáreas"),
+    ("h", "horas"),
+    ("g", "gramos"),
+    ("%", "por ciento"),
+]
+SPANISH_UNIT_RX = re.compile(
+    r"(\d)\s?(" + "|".join(re.escape(unit) for unit, _ in SPANISH_UNITS) + r")(?![\w/])"
+)
+SPANISH_UNIT_WORDS = {unit: words for unit, words in SPANISH_UNITS}
+# A figure: never part of an identifier such as "T1", "P2O5" or "INIA 1095a".
+SPANISH_NUMBER_RX = re.compile(r"(?<![\w,.])(\d{1,3}(?:\.\d{3})+|\d+)(?:,(\d+))?(?![\w.])")
+# A range or a ratio spoken as "a": "2-4 m", "0,9–5,2", "80:20".
+SPANISH_RANGE_RX = re.compile(r"(?<=\d)\s?[–—:-]\s?(?=\d)")
+# Abbreviations a Spanish voice would otherwise spell out letter by letter.
+SPANISH_ABBREVIATIONS = [
+    (re.compile(r"\bp\.\s?ej\.", re.I), "por ejemplo"),
+    (re.compile(r"\bvs\.?(?=\s)"), "versus"),
+    (re.compile(r"\bmáx\."), "máximo"),
+    (re.compile(r"\bmín\."), "mínimo"),
+    (re.compile(r"\betc\."), "etcétera"),
+]
+
+
+def spanish_number_words(integer: str, fraction: str | None) -> str:
+    from num2words import num2words
+
+    words = num2words(int(integer.replace(".", "")), lang="es")
+    if fraction:
+        words += " coma " + num2words(int(fraction), lang="es")
+    return words
+
+
+def normalize_spanish(text: str) -> str:
+    for pattern, replacement in SPANISH_ABBREVIATIONS:
+        text = pattern.sub(replacement, text)
+    text = SPANISH_UNIT_RX.sub(lambda m: f"{m.group(1)} {SPANISH_UNIT_WORDS[m.group(2)]}", text)
+    text = SPANISH_RANGE_RX.sub(" a ", text)
+    return SPANISH_NUMBER_RX.sub(lambda m: spanish_number_words(m.group(1), m.group(2)), text)
+
+
+# Applied before abogen, per Kokoro language code.
+LANGUAGE_PRENORMALIZERS = {"e": normalize_spanish}
+
+
+def prenormalize(text: str, language: str) -> str:
+    handler = LANGUAGE_PRENORMALIZERS.get(language)
+    return handler(text) if handler else text
+
+
+def spoken_title(title: str, language: str = "b") -> str:
     from abogen.kokoro_text_normalization import normalize_roman_numeral_titles
 
     cleaned = normalize_roman_numeral_titles([str(title or "").strip()])[0]
     match = re.match(r"^\s*(\d+)\s*[:.]\s*(.+)$", cleaned)
     if match:
-        cleaned = f"Chapter {match.group(1)}. {match.group(2)}"
+        word = CHAPTER_WORD.get(language, "Chapter")
+        cleaned = f"{word} {match.group(1)}. {match.group(2)}"
     if cleaned and not cleaned.endswith((".", "!", "?")):
         cleaned += "."
     return cleaned
 
 
-def normalization_settings() -> Json:
+def normalization_settings(language: str = "b") -> Json:
     from abogen.normalization_settings import get_runtime_settings
 
-    return {
+    settings = {
         key: value
         for key, value in get_runtime_settings().items()
         if key.startswith("normalization_")
     }
+    if language in ENGLISH_LANGS:
+        return settings
+    for key, value in settings.items():
+        if isinstance(value, bool) and any(part in key for part in ENGLISH_ONLY_NORMALIZATION):
+            settings[key] = False
+    return settings
+
+
+# Kokoro maps one espeak voice per language code ('e' -> 'es', Castilian).
+# A book in another dialect needs a different espeak voice: es-419 gives the
+# Latin American seseo/yeísmo instead of the peninsular /θ/ and /ʎ/. The
+# override is recorded in the engine identity, so it is part of the immutable
+# plan and a resume can never silently switch dialect.
+def apply_espeak_override(engine: Json) -> None:
+    override = engine.get("espeak_language")
+    if not override:
+        return
+    from kokoro import pipeline as kokoro_pipeline
+
+    kokoro_pipeline.LANG_CODES[str(engine["language"])] = str(override)
 
 
 def normalize_text(text: str, settings: Json) -> str:
@@ -158,7 +287,14 @@ def normalize_text(text: str, settings: Json) -> str:
     return normalize_for_pipeline(text, settings=settings)
 
 
-def kokoro_identity(repo_id: str, voice: str, language: str, speed: float, device: str) -> Json:
+def kokoro_identity(
+    repo_id: str,
+    voice: str,
+    language: str,
+    speed: float,
+    device: str,
+    espeak_language: str | None = None,
+) -> Json:
     from huggingface_hub import hf_hub_download
     from kokoro.model import KModel
 
@@ -168,7 +304,7 @@ def kokoro_identity(repo_id: str, voice: str, language: str, speed: float, devic
     revision = model_path.parent.name
     config_path = Path(hf_hub_download(repo_id=repo_id, filename="config.json", revision=revision))
     voice_path = Path(hf_hub_download(repo_id=repo_id, filename=f"voices/{voice}.pt", revision=revision))
-    return {
+    identity: Json = {
         "name": "kokoro",
         "repo_id": repo_id,
         "revision": revision,
@@ -186,6 +322,9 @@ def kokoro_identity(repo_id: str, voice: str, language: str, speed: float, devic
             "misaki": package_version("misaki"),
         },
     }
+    if espeak_language:
+        identity["espeak_language"] = espeak_language
+    return identity
 
 
 def extract_cover(parser: object) -> tuple[Json | None, bytes | None]:
@@ -276,8 +415,10 @@ def build_plan(
 
     metadata = parser.get_metadata() or {}
     cover, cover_bytes = extract_cover(parser)
-    effective_normalization = normalization_settings()
-    quiet = KPipeline(lang_code=str(engine["language"]), repo_id=str(engine["repo_id"]), model=False)
+    language = str(engine["language"])
+    apply_espeak_override(engine)
+    effective_normalization = normalization_settings(language)
+    quiet = KPipeline(lang_code=language, repo_id=str(engine["repo_id"]), model=False)
     chapters: list[Json] = []
     units: list[Json] = []
 
@@ -296,7 +437,8 @@ def build_plan(
         paragraph_records: list[Json] = []
 
         if include_spoken_titles:
-            normalized_title = normalize_text(spoken_title(title), effective_normalization)
+            spoken = prenormalize(spoken_title(title, language), language)
+            normalized_title = normalize_text(spoken, effective_normalization)
             title_units = freeze_units(quiet, normalized_title, index, "title", None, engine)
             units.extend(title_units)
             for position, unit in enumerate(title_units):
@@ -313,7 +455,7 @@ def build_plan(
             raw = str(chunk.get("text") or "").strip()
             if not raw:
                 continue
-            normalized = normalize_text(raw, effective_normalization)
+            normalized = normalize_text(prenormalize(raw, language), effective_normalization)
             paragraph_units = freeze_units(quiet, normalized, index, "body", paragraph_index, engine)
             units.extend(paragraph_units)
             unit_hashes = [str(unit["dependency_sha256"]) for unit in paragraph_units]
@@ -373,6 +515,11 @@ def build_plan(
             "segmenter": SEGMENTER_VERSION,
             "split_pattern": "\\n+",
             "replace_single_newlines": False,
+            **(
+                {"prenormalizer": f"audiobook.{LANGUAGE_PRENORMALIZERS[language].__name__}"}
+                if language in LANGUAGE_PRENORMALIZERS
+                else {}
+            ),
         },
         "synthesis": engine,
         "sample_rate": SAMPLE_RATE,
@@ -1040,6 +1187,7 @@ def make_kokoro_synthesizer(engine: Json) -> Synthesizer:
             raise RuntimeError(f"Kokoro dependency hash changed: {path}")
     device = str(engine["device"])
     model = KModel(repo_id=repo_id, config=str(config_path), model=str(model_path)).to(device).eval()
+    apply_espeak_override(engine)
     pipeline = KPipeline(
         lang_code=str(engine["language"]),
         repo_id=repo_id,
@@ -1086,10 +1234,15 @@ def build_argument_parser() -> argparse.ArgumentParser:
     render.add_argument("--engine", choices=["kokoro"], default="kokoro")
     render.add_argument("--voice", default="bm_george")
     render.add_argument("--lang", default="b", help="Kokoro language code")
+    render.add_argument(
+        "--espeak-language",
+        default=None,
+        help="espeak-ng voice override for the G2P, e.g. es-419 for Latin American Spanish",
+    )
     render.add_argument("--speed", type=float, default=1.0)
     render.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     render.add_argument("--repo-id", default="hexgrad/Kokoro-82M")
-    render.add_argument("--runs-dir", type=Path, default=Path("out/runs"))
+    render.add_argument("--runs-dir", type=Path, default=Path("out/work/runs"))
     render.add_argument("--output", type=Path)
     render.add_argument("--no-title", action="store_true", help="do not speak chapter titles")
     render.add_argument("--max-attempts", type=int, default=3)
@@ -1106,7 +1259,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.max_attempts < 1:
         raise ValueError("--max-attempts must be at least one")
     selected = parse_chapters(args.chapters)
-    engine = kokoro_identity(args.repo_id, args.voice, args.lang, args.speed, args.device)
+    engine = kokoro_identity(
+        args.repo_id, args.voice, args.lang, args.speed, args.device, args.espeak_language
+    )
     plan, cover_bytes = build_plan(
         args.epub,
         selected,
@@ -1117,7 +1272,7 @@ def main(argv: list[str] | None = None) -> int:
     run_dir = ensure_plan(runs_dir, plan, cover_bytes)
     book = dict(plan["book"])
     output_stem = safe_filename(f"{book['title']} - {book['author']}")
-    output = args.output or (runs_dir.parent / f"{output_stem}.m4b")
+    output = args.output or (Path("out/books") / f"{output_stem}.m4b")
     print(f"PLAN {plan['plan_sha256']} ({len(plan['units'])} units, {len(plan['chapters'])} chapters)")
     execute_run(
         plan,
