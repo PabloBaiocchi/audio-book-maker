@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Convert EPUB chapters into a chaptered M4B locally with Kokoro. Use `audiobook.py`; it checkpoints every synthesis unit, validates artifacts, and resumes safely after interruption.
+Convert EPUB or PDF chapters into a chaptered M4B locally with Kokoro. Use `audiobook.py`; it checkpoints every synthesis unit, validates artifacts, and resumes safely after interruption.
 
 ## Rules
 
@@ -20,6 +20,7 @@ Expected project inputs and executables:
 
 ```text
 books/the-prince.epub
+books/super_system_2.pdf
 .venv/bin/python
 ffmpeg
 ffprobe
@@ -84,7 +85,64 @@ for v in ef_dora em_alex em_santa; do
 done
 ```
 
-Use `--no-title` for these EPUBs: the extractor already emits the section heading as the first spoken chunk, so a spoken title says it twice.
+Use `--no-title` for these EPUBs: the extractor already emits the section heading as the first spoken chunk, so a spoken title says it twice. Every EPUB heading (`h1`–`h6`) is extracted as a paragraph of its own, so it gets a paragraph pause instead of running into the first sentence after it.
+
+## Paragraphs in another language
+
+An EPUB paragraph marked `<p lang="es">` (book-parser writes it from a `[es] ` line prefix) is read by the voice that `--paragraph-voice LANG=VOICE[:ESPEAK]` maps to that language; every other paragraph keeps the narrator. The voice prefix sets the Kokoro language (`ef_dora` → `e`), and the optional espeak voice works like `--espeak-language`. A marked language without a mapping is read by the narrator. The paragraph voices are part of the immutable plan.
+
+Juan Perón: British narrator, Spanish epigraphs in Latin American Spanish, published as `out/books/Juan Peron The Life of the Peoples Colonel - Jill Hedges.m4b`:
+
+```bash
+.venv/bin/python audiobook.py render \
+  "books/Juan Peron - audiobook.epub" \
+  --chapters 0:19 \
+  --engine kokoro \
+  --voice bm_george \
+  --lang b \
+  --paragraph-voice es=ef_dora:es-419 \
+  --speed 1.0 \
+  --no-title \
+  --resume
+```
+
+## PDF books
+
+A PDF has no chapter markup, so `audiobook.py` extracts one section per page and the operator groups pages into chapters with `--chapter-map` (mutually exclusive with `--chapters`). Section indices are zero-based: section `2` is page 3.
+
+```json
+[
+  {"title": "Foreword", "sections": "2:4"},
+  {"title": "Preface", "sections": "5:6"}
+]
+```
+
+Paragraph structure is recovered from page geometry, because typeset body text has no blank lines: a paragraph ends where the next line starts a new text block, where extra leading precedes it, or where the ragged right edge shows that the next line's first word would still have fitted. A mid-sentence break in front of a lowercase word is treated as layout noise. Bare-numeral lines are dropped as page footers, dot leaders are collapsed, and a paragraph split by a page break is rejoined inside a chapter.
+
+PDF metadata is usually junk, so pass `--title` and `--author`; both are frozen into the plan and drive the M4B tags and the default output filename. A PDF contributes no cover, and `audiobook.py` validates that the M4B then carries no video stream.
+
+`--hyphenated-numbers separate` speaks `10-9` as *ten nine* instead of abogen's range reading *ten to nine*. Use it for books where hyphenated numerals are pairs — card ranks, scores — and leave the default `range` where `10-20` really is a range.
+
+Use `--no-title` when the page text already opens with the chapter heading, which is the normal case for a PDF.
+
+Super System 2 is 446 pages of poker with 17 chapters, published as `out/books/Super System 2 - Doyle Brunson.m4b`:
+
+```bash
+.venv/bin/python audiobook.py render \
+  books/super_system_2.pdf \
+  --chapter-map books/super_system_2.chapters.json \
+  --title "Super System 2" \
+  --author "Doyle Brunson" \
+  --engine kokoro \
+  --voice am_michael \
+  --lang a \
+  --speed 1.0 \
+  --hyphenated-numbers separate \
+  --no-title \
+  --resume
+```
+
+The card suits in this PDF have no Unicode mapping — every extractor emits a placeholder, so `A? K?` is really `A♦ K♦`. The suit cannot be recovered; a placeholder glued to a card rank is dropped, and the rank alone is spoken.
 
 ## Full-book render
 

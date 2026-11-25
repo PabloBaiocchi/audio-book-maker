@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Resumable EPUB-to-M4B rendering with atomic Kokoro checkpoints."""
+"""Resumable EPUB/PDF-to-M4B rendering with atomic Kokoro checkpoints."""
 
 from __future__ import annotations
 
@@ -25,9 +25,14 @@ import soundfile as sf
 SAMPLE_RATE = 24_000
 PARAGRAPH_GAP_FRAMES = 8_400
 TITLE_GAP_FRAMES = 14_400
-PLAN_SCHEMA_VERSION = 1
+# The plan schema versions the plan document; the unit schema versions what a
+# single synthesis unit depends on. They are separate so the plan can gain
+# fields without invalidating committed audio.
+PLAN_SCHEMA_VERSION = 2
+UNIT_SCHEMA_VERSION = 1
 MARKER_SCHEMA_VERSION = 1
 SEGMENTER_VERSION = "kokoro-phonemes-v1"
+PDF_EXTRACTOR_VERSION = "pymupdf-line-fit-v1"
 AAC_OPTIONS = ["-c:a", "aac", "-q:a", "2", "-movflags", "+faststart"]
 
 Json = dict[str, object]
@@ -128,6 +133,32 @@ def parse_chapters(specification: str) -> list[int]:
     if len(values) != len(set(values)):
         raise ValueError("chapter selection contains duplicates")
     return values
+
+
+def parse_chapter_map(path: Path) -> list[Json]:
+    """Explicit chapter groups: [{"title": str, "sections": "2:4" | [2, 3, 4]}].
+
+    A PDF has one section per page, so several sections have to become one
+    chapter. Titles come from the operator because a page carries none.
+    """
+    entries = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"chapter map must be a non-empty list: {path}")
+    groups: list[Json] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError(f"chapter map entries must be objects: {entry!r}")
+        specification = entry.get("sections")
+        sections = (
+            parse_chapters(specification)
+            if isinstance(specification, str)
+            else [int(value) for value in (specification or [])]
+        )
+        if not sections:
+            raise ValueError(f"chapter map entry selects no sections: {entry!r}")
+        title = entry.get("title")
+        groups.append({"title": str(title) if title else None, "sections": sections})
+    return groups
 
 
 # Kokoro language codes whose text is English. Everything else needs the
@@ -236,6 +267,23 @@ LANGUAGE_PRENORMALIZERS = {"e": normalize_spanish}
 def prenormalize(text: str, language: str) -> str:
     handler = LANGUAGE_PRENORMALIZERS.get(language)
     return handler(text) if handler else text
+
+
+# abogen reads any pair of adjacent numerals as a range, so "10-9" becomes
+# "ten to nine" and "2-3-4" becomes "2-three to four". In a book where
+# hyphenated numerals are pairs rather than ranges — card ranks, scores — the
+# numbers are spoken here, before abogen can see a figure. Opt-in per book:
+# "pages 10-20" really is a range.
+HYPHENATED_NUMBERS_RX = re.compile(r"(?<![\w.$])\d{1,2}(?:-\d{1,2})+(?![\w.])")
+
+
+def separate_hyphenated_numbers(text: str) -> str:
+    from num2words import num2words
+
+    return HYPHENATED_NUMBERS_RX.sub(
+        lambda match: " ".join(num2words(int(part)) for part in match.group(0).split("-")),
+        text,
+    )
 
 
 def spoken_title(title: str, language: str = "b") -> str:
@@ -370,7 +418,7 @@ def freeze_units(
             else f"ch{chapter_index:04d}/p{paragraph_index:04d}/s{segment_index:04d}"
         )
         dependency = {
-            "schema_version": PLAN_SCHEMA_VERSION,
+            "schema_version": UNIT_SCHEMA_VERSION,
             "engine": engine,
             "role": role,
             "text": str(result.graphemes),
@@ -391,45 +439,310 @@ def freeze_units(
     return frozen
 
 
+# A PDF carries no paragraph markup. PyMuPDF returns one record per rendered
+# line, and body text here has no indentation and no blank line between
+# paragraphs, so three signals delimit a paragraph: the following line starts
+# a new text block, extra leading precedes it, or the ragged right edge shows
+# that its first word would still have fitted on the current line. A line that
+# is nothing but a numeral is a page footer, and dot runs are index leaders.
+PDF_FOOTER_RX = re.compile(r"^\d+$")
+PDF_SENTENCE_END_RX = re.compile("[.!?][\"')\u2019\u201d]*$")
+DOT_LEADER_RX = re.compile(r"\.{3,}")
+# The suit glyphs in this book have no Unicode mapping, so every extractor
+# emits a placeholder: "A? K?" is really "A<diamond> K<diamond>". The suit is
+# unrecoverable, and a placeholder read aloud ("A question mark") is worse than
+# no suit at all, so a placeholder glued to a card rank is dropped.
+PDF_SUIT_MARKER_RX = re.compile("(?<![\\w-])(10|[2-9AKQJ])[?\u2122\u00ae\u00b4\u00a9\u00a2]")
+PDF_WORD_GAP_POINTS = 4.0
+PDF_LEADING_SLACK_POINTS = 3.0
+PDF_PAGE_BREAK_SLACK_POINTS = 20.0
+
+
+def join_wrapped(lines: list[str]) -> str:
+    """One paragraph out of hard-wrapped lines."""
+    joined = ""
+    for line in lines:
+        piece = str(line).strip()
+        if not piece:
+            continue
+        if not joined:
+            joined = piece
+        elif joined.endswith("-") and (piece[:1].islower() or piece[:1].isdigit()):
+            joined = joined[:-1] + piece
+        else:
+            joined = f"{joined} {piece}"
+    return PDF_SUIT_MARKER_RX.sub(r"\1", DOT_LEADER_RX.sub(". ", joined)).strip()
+
+
+def pdf_page_lines(page: object) -> list[Json]:
+    """Body lines of one page, in reading order, footers dropped."""
+    words: dict[tuple[int, int], list[tuple[float, float, str]]] = {}
+    spans: dict[tuple[int, int], tuple[float, float]] = {}
+    for x0, y0, x1, y1, word, block_number, line_number, _word_number in page.get_text("words"):
+        key = (int(block_number), int(line_number))
+        words.setdefault(key, []).append((float(x0), float(x1), str(word)))
+        top, bottom = spans.get(key, (float(y0), float(y1)))
+        spans[key] = (min(top, float(y0)), max(bottom, float(y1)))
+    lines: list[Json] = []
+    for key in sorted(words, key=lambda key: (round(spans[key][0], 1), min(word[0] for word in words[key]))):
+        ordered = sorted(words[key], key=lambda word: word[0])
+        text = " ".join(word for _x0, _x1, word in ordered)
+        if PDF_FOOTER_RX.match(text.strip()):
+            continue
+        lines.append(
+            {
+                "text": text,
+                "block": key[0],
+                "top": spans[key][0],
+                "bottom": spans[key][1],
+                "right_edge": max(x1 for _x0, x1, _word in ordered),
+                "first_word_width": ordered[0][1] - ordered[0][0],
+            }
+        )
+    return lines
+
+
+def pdf_page_paragraphs(page: object) -> tuple[list[str], bool]:
+    """Paragraphs on one page, and whether the last of them ends on it."""
+    lines = pdf_page_lines(page)
+    if not lines:
+        return [], True
+    right_margin = max(float(line["right_edge"]) for line in lines)
+    paragraphs: list[str] = []
+    pending: list[str] = []
+    for position, line in enumerate(lines):
+        pending.append(str(line["text"]))
+        if position + 1 == len(lines):
+            continue
+        following = lines[position + 1]
+        breaks = (
+            following["block"] != line["block"]
+            or float(following["top"]) - float(line["bottom"]) > PDF_LEADING_SLACK_POINTS
+            or float(line["right_edge"]) + PDF_WORD_GAP_POINTS + float(following["first_word_width"])
+            <= right_margin
+        )
+        # A paragraph never ends mid-sentence in front of a lowercase word, so
+        # a block or fit signal there is layout noise, not a paragraph break.
+        continuation = (
+            PDF_SENTENCE_END_RX.search(str(line["text"]).rstrip()) is None
+            and str(following["text"])[:1].islower()
+        )
+        if breaks and not continuation:
+            paragraphs.append(join_wrapped(pending))
+            pending = []
+    tail = join_wrapped(pending)
+    paragraphs.append(tail)
+    ends_paragraph = (
+        float(lines[-1]["right_edge"]) + PDF_PAGE_BREAK_SLACK_POINTS <= right_margin
+        and PDF_SENTENCE_END_RX.search(tail) is not None
+    )
+    return [paragraph for paragraph in paragraphs if paragraph], ends_paragraph
+
+
+def pdf_source(path: Path) -> Json:
+    """One section per page, with the paragraph structure recovered."""
+    import pymupdf
+
+    document = pymupdf.open(path)
+    try:
+        sections: list[Json] = []
+        for number in range(document.page_count):
+            paragraphs, ends_paragraph = pdf_page_paragraphs(document[number])
+            sections.append(
+                {
+                    "href": f"page_{number + 1}",
+                    "title": f"Page {number + 1}",
+                    "paragraphs": paragraphs,
+                    "ends_paragraph": ends_paragraph,
+                    "text": "\n\n".join(paragraphs),
+                }
+            )
+        metadata = dict(document.metadata or {})
+    finally:
+        document.close()
+    return {
+        "sections": sections,
+        "metadata": {
+            "title": str(metadata.get("title") or ""),
+            "author": str(metadata.get("author") or ""),
+            "language": "",
+        },
+        "cover": None,
+        "cover_bytes": None,
+        "extraction": {
+            "parser": "audiobook.pdf_source",
+            "pdf_extractor": PDF_EXTRACTOR_VERSION,
+            "word_gap_points": PDF_WORD_GAP_POINTS,
+            "page_break_slack_points": PDF_PAGE_BREAK_SLACK_POINTS,
+            "packages": {
+                "abogen": package_version("abogen"),
+                "PyMuPDF": package_version("PyMuPDF"),
+                "numpy": package_version("numpy"),
+                "spacy": package_version("spacy"),
+                "spacy_model": package_version(os.environ.get("ABOGEN_SPACY_MODEL", "en_core_web_sm")),
+            },
+        },
+    }
+
+
+# abogen ends a paragraph only after <p> and <div>, and its text cleaner joins
+# single newlines with a space whatever process_content is told (the value
+# comes from abogen's own config), so a heading ran straight into the sentence
+# after it: "Chapter 1: A Brief Childhood Dónde estará…". A blank line at the
+# end of every heading makes it a paragraph of its own; it goes inside the
+# element because the parser drops whitespace-only text between elements.
+EPUB_HEADING_END_RX = re.compile(r"(</h[1-6]\s*>)", re.IGNORECASE)
+# A paragraph in another language (<p lang="es">) is read by the voice that
+# --paragraph-voice maps to that language. abogen flattens the markup, so the
+# language travels through extraction as a private-use marker at the start of
+# the paragraph text; build_plan strips it again.
+EPUB_LANG_PARAGRAPH_RX = re.compile(
+    r"(<p\b[^>]*?\blang=[\"']([A-Za-z]{2,3})(?:-[A-Za-z0-9]+)*[\"'][^>]*>)", re.IGNORECASE
+)
+PARAGRAPH_LANG_MARK_RX = re.compile("\ue000([a-z]{2,3})\ue001")
+
+
+def epub_source(path: Path) -> Json:
+    """One section per EPUB document, text and paragraphs taken from markup."""
+    import ebooklib
+    from abogen.book_parser import get_book_parser
+    from abogen.utils import load_config
+
+    replace_single_newlines = bool(load_config().get("replace_single_newlines", True))
+    parser = get_book_parser(str(path))
+    for item in parser.book.get_items_of_type(ebooklib.ITEM_DOCUMENT):
+        markup = item.get_content().decode("utf-8", errors="ignore")
+        markup = EPUB_HEADING_END_RX.sub("\n\n\\1", markup)
+        markup = EPUB_LANG_PARAGRAPH_RX.sub(
+            lambda match: f"{match.group(1)}\ue000{match.group(2).lower()}\ue001", markup
+        )
+        item.set_content(markup.encode("utf-8"))
+    parser.process_content(replace_single_newlines=replace_single_newlines)
+    cover, cover_bytes = extract_cover(parser)
+    metadata = parser.get_metadata() or {}
+    sections: list[Json] = [
+        {
+            "href": href,
+            "title": str(title or ""),
+            "paragraphs": None,
+            "ends_paragraph": True,
+            "text": str(parser.content_texts.get(href) or ""),
+        }
+        for href, title in parser.get_chapters()
+    ]
+    return {
+        "sections": sections,
+        "metadata": {
+            "title": str(metadata.get("title") or ""),
+            "author": str(metadata.get("author") or metadata.get("creator") or ""),
+            "language": str(metadata.get("language") or ""),
+        },
+        "cover": cover,
+        "cover_bytes": cover_bytes,
+        "extraction": {
+            "parser": "abogen.book_parser.EpubParser",
+            "replace_single_newlines": replace_single_newlines,
+            "heading_paragraphs": True,
+            "packages": {
+                "abogen": package_version("abogen"),
+                "EbookLib": package_version("EbookLib"),
+                "numpy": package_version("numpy"),
+                "spacy": package_version("spacy"),
+                "spacy_model": package_version(os.environ.get("ABOGEN_SPACY_MODEL", "en_core_web_sm")),
+            },
+        },
+    }
+
+
+def load_source(path: Path) -> Json:
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    return pdf_source(path) if path.suffix.lower() == ".pdf" else epub_source(path)
+
+
+def chapter_text(sections: list[Json], indices: list[int]) -> str:
+    """One chapter's text, rejoining paragraphs that run across a page break."""
+    if all(sections[index].get("paragraphs") is None for index in indices):
+        return "\n\n".join(str(sections[index]["text"]) for index in indices)
+    paragraphs: list[str] = []
+    continued = False
+    for index in indices:
+        section = sections[index]
+        page = [str(paragraph) for paragraph in (section["paragraphs"] or [])]
+        if not page:
+            continue
+        if continued and paragraphs:
+            paragraphs[-1] = join_wrapped([paragraphs[-1], page.pop(0)])
+        paragraphs.extend(page)
+        continued = not bool(section["ends_paragraph"])
+    return "\n\n".join(paragraphs)
+
+
 def build_plan(
-    epub: Path,
-    chapter_indices: list[int],
+    source_path: Path,
+    groups: list[Json],
     engine: Json,
     *,
     include_spoken_titles: bool,
+    hyphenated_numbers: str = "range",
+    title: str | None = None,
+    author: str | None = None,
+    paragraph_voices: dict[str, Json] | None = None,
 ) -> tuple[Json, bytes | None]:
-    from abogen.book_parser import get_book_parser
     from abogen.chunking import chunk_text
     from abogen.utils import calculate_text_length
     from kokoro import KPipeline
 
-    epub = epub.resolve()
-    if not epub.is_file():
-        raise FileNotFoundError(epub)
-    parser = get_book_parser(str(epub))
-    parser.process_content(replace_single_newlines=False)
-    available = parser.get_chapters()
-    missing = sorted(set(chapter_indices) - set(range(len(available))))
+    source_path = source_path.resolve()
+    source = load_source(source_path)
+    sections = list(source["sections"])
+    requested = sorted({int(index) for group in groups for index in list(group["sections"])})
+    missing = [index for index in requested if not 0 <= index < len(sections)]
     if missing:
-        raise ValueError(f"chapter indices do not exist: {missing}; EPUB has {len(available)} sections")
+        raise ValueError(f"section indices do not exist: {missing}; source has {len(sections)} sections")
 
-    metadata = parser.get_metadata() or {}
-    cover, cover_bytes = extract_cover(parser)
+    metadata = dict(source["metadata"])
     language = str(engine["language"])
     apply_espeak_override(engine)
     effective_normalization = normalization_settings(language)
+
+    def prepare(text: str, voice_engine: Json) -> str:
+        prepared = prenormalize(text, str(voice_engine["language"]))
+        if hyphenated_numbers == "separate" and voice_engine is engine:
+            return separate_hyphenated_numbers(prepared)
+        return prepared
+
     quiet = KPipeline(lang_code=language, repo_id=str(engine["repo_id"]), model=False)
+    # Kokoro keeps one espeak voice per language code, so a paragraph voice
+    # may share the narrator's language only with the same espeak override.
+    paragraph_voices = dict(paragraph_voices or {})
+    espeak_by_language: dict[str, object] = {language: engine.get("espeak_language")}
+    voices: dict[str, tuple[Json, object, Json]] = {}
+    for tag, voice_engine in sorted(paragraph_voices.items()):
+        voice_language = str(voice_engine["language"])
+        espeak = voice_engine.get("espeak_language")
+        if espeak_by_language.setdefault(voice_language, espeak) != espeak:
+            raise ValueError(f"paragraph voice '{tag}' needs another espeak voice for Kokoro language '{voice_language}'")
+        apply_espeak_override(voice_engine)
+        voices[tag] = (
+            voice_engine,
+            KPipeline(lang_code=voice_language, repo_id=str(voice_engine["repo_id"]), model=False),
+            normalization_settings(voice_language),
+        )
     chapters: list[Json] = []
     units: list[Json] = []
 
-    for index in chapter_indices:
-        href, title_value = available[index]
-        title = str(title_value or f"Chapter {index}")
-        extracted = str(parser.content_texts.get(href) or "")
+    for group in groups:
+        indices = [int(index) for index in list(group["sections"])]
+        index = indices[0]
+        section = sections[index]
+        chapter_title = str(group["title"] or section["title"] or f"Chapter {index}")
+        marked = chapter_text(sections, indices)
+        extracted = PARAGRAPH_LANG_MARK_RX.sub("", marked)
         paragraph_chunks = chunk_text(
             chapter_index=index,
-            chapter_title=title,
-            text=extracted,
+            chapter_title=chapter_title,
+            text=marked,
             level="paragraph",
             chunk_prefix=f"{index:04d}",
         )
@@ -437,7 +750,7 @@ def build_plan(
         paragraph_records: list[Json] = []
 
         if include_spoken_titles:
-            spoken = prenormalize(spoken_title(title, language), language)
+            spoken = prepare(spoken_title(chapter_title, language), engine)
             normalized_title = normalize_text(spoken, effective_normalization)
             title_units = freeze_units(quiet, normalized_title, index, "title", None, engine)
             units.extend(title_units)
@@ -453,20 +766,29 @@ def build_plan(
 
         for paragraph_index, chunk in enumerate(paragraph_chunks):
             raw = str(chunk.get("text") or "").strip()
+            tags = PARAGRAPH_LANG_MARK_RX.findall(raw)
+            if tags and (len(set(tags)) > 1 or not raw.startswith("\ue000")):
+                raise ValueError(f"chapter {index} paragraph {paragraph_index} mixes languages: {raw[:80]!r}")
+            raw = PARAGRAPH_LANG_MARK_RX.sub("", raw).strip()
             if not raw:
                 continue
-            normalized = normalize_text(prenormalize(raw, language), effective_normalization)
-            paragraph_units = freeze_units(quiet, normalized, index, "body", paragraph_index, engine)
-            units.extend(paragraph_units)
-            unit_hashes = [str(unit["dependency_sha256"]) for unit in paragraph_units]
-            paragraph_records.append(
-                {
-                    "index": paragraph_index,
-                    "raw_text": raw,
-                    "normalized_text": normalized,
-                    "unit_sha256s": unit_hashes,
-                }
+            voice_engine, voice_quiet, voice_normalization = voices.get(
+                tags[0] if tags else "", (engine, quiet, effective_normalization)
             )
+            normalized = normalize_text(prepare(raw, voice_engine), voice_normalization)
+            paragraph_units = freeze_units(voice_quiet, normalized, index, "body", paragraph_index, voice_engine)
+            record: Json = {
+                "index": paragraph_index,
+                "raw_text": raw,
+                "normalized_text": normalized,
+                "unit_sha256s": [str(unit["dependency_sha256"]) for unit in paragraph_units],
+            }
+            if voice_engine is not engine:
+                record["voice"] = str(voice_engine["voice"])
+                for unit in paragraph_units:
+                    unit["voice"] = str(voice_engine["voice"])
+            units.extend(paragraph_units)
+            paragraph_records.append(record)
             for position, unit in enumerate(paragraph_units):
                 events.append(
                     {
@@ -480,8 +802,9 @@ def build_plan(
         chapters.append(
             {
                 "index": index,
-                "href": href,
-                "title": title,
+                "href": str(section["href"]),
+                "sections": indices,
+                "title": chapter_title,
                 "extracted_text": extracted,
                 "character_count": calculate_text_length(extracted),
                 "spoken_title_text": normalized_title,
@@ -492,29 +815,22 @@ def build_plan(
 
     plan_core: Json = {
         "schema_version": PLAN_SCHEMA_VERSION,
-        "source": {"sha256": sha256_file(epub), "byte_size": epub.stat().st_size},
+        "source": {"sha256": sha256_file(source_path), "byte_size": source_path.stat().st_size},
         "book": {
-            "title": str(metadata.get("title") or epub.stem),
-            "author": str(metadata.get("author") or metadata.get("creator") or "Unknown Author"),
+            "title": str(title or metadata.get("title") or source_path.stem),
+            "author": str(author or metadata.get("author") or "Unknown Author"),
             "language": str(metadata.get("language") or ""),
-            "cover": cover,
+            "cover": source["cover"],
         },
         "selection": [chapter["index"] for chapter in chapters],
         "extraction": {
-            "parser": "abogen.book_parser.EpubParser",
-            "packages": {
-                "abogen": package_version("abogen"),
-                "EbookLib": package_version("EbookLib"),
-                "numpy": package_version("numpy"),
-                "spacy": package_version("spacy"),
-                "spacy_model": package_version(os.environ.get("ABOGEN_SPACY_MODEL", "en_core_web_sm")),
-            },
+            **dict(source["extraction"]),
             "normalizer": "abogen.kokoro_text_normalization.normalize_for_pipeline",
             "normalization_settings": effective_normalization,
             "spacy_model": os.environ.get("ABOGEN_SPACY_MODEL", "en_core_web_sm"),
             "segmenter": SEGMENTER_VERSION,
             "split_pattern": "\\n+",
-            "replace_single_newlines": False,
+            "hyphenated_numbers": hyphenated_numbers,
             **(
                 {"prenormalizer": f"audiobook.{LANGUAGE_PRENORMALIZERS[language].__name__}"}
                 if language in LANGUAGE_PRENORMALIZERS
@@ -522,6 +838,7 @@ def build_plan(
             ),
         },
         "synthesis": engine,
+        **({"paragraph_voices": paragraph_voices} if paragraph_voices else {}),
         "sample_rate": SAMPLE_RATE,
         "spoken_titles": include_spoken_titles,
         "title_gap_frames": TITLE_GAP_FRAMES,
@@ -532,7 +849,7 @@ def build_plan(
     plan_sha256 = sha256_value(plan_core)
     plan = dict(plan_core)
     plan["plan_sha256"] = plan_sha256
-    return plan, cover_bytes
+    return plan, source["cover_bytes"]
 
 
 def ensure_plan(runs_dir: Path, plan: Json, cover_bytes: bytes | None) -> Path:
@@ -1165,22 +1482,31 @@ def publish(final_path: Path, output_path: Path, artifact_sha256: str) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def make_kokoro_synthesizer(engine: Json) -> Synthesizer:
+def make_kokoro_synthesizer(engine: Json, paragraph_engines: list[Json] | None = None) -> Synthesizer:
+    """One model; the narrator voice, or the paragraph voice a unit names."""
     from huggingface_hub import hf_hub_download
     from kokoro import KModel, KPipeline
 
+    engines = [engine, *(paragraph_engines or [])]
+    shared = ("repo_id", "revision", "model_sha256", "config_sha256", "speed", "device", "dtype")
+    for other in engines[1:]:
+        if any(other[key] != engine[key] for key in shared):
+            raise ValueError(f"paragraph voice {other['voice']} needs another Kokoro model or speed than the narrator")
     repo_id = str(engine["repo_id"])
     revision = str(engine["revision"])
     model_name = KModel.MODEL_NAMES[repo_id]
     model_path = Path(hf_hub_download(repo_id=repo_id, filename=model_name, revision=revision))
     config_path = Path(hf_hub_download(repo_id=repo_id, filename="config.json", revision=revision))
-    voice_path = Path(
-        hf_hub_download(repo_id=repo_id, filename=f"voices/{engine['voice']}.pt", revision=revision)
-    )
+    voice_paths = {
+        str(voice_engine["voice"]): Path(
+            hf_hub_download(repo_id=repo_id, filename=f"voices/{voice_engine['voice']}.pt", revision=revision)
+        )
+        for voice_engine in engines
+    }
     expected_hashes = {
         model_path: str(engine["model_sha256"]),
         config_path: str(engine["config_sha256"]),
-        voice_path: str(engine["voice_sha256"]),
+        **{voice_paths[str(voice_engine["voice"])]: str(voice_engine["voice_sha256"]) for voice_engine in engines},
     }
     for path, expected in expected_hashes.items():
         if sha256_file(path) != expected:
@@ -1193,10 +1519,11 @@ def make_kokoro_synthesizer(engine: Json) -> Synthesizer:
         repo_id=repo_id,
         model=model,
     )
-    voice = str(voice_path)
+    narrator = str(engine["voice"])
     speed = float(engine["speed"])
 
     def synthesize(unit: Json) -> np.ndarray:
+        voice = str(voice_paths[str(unit.get("voice", narrator))])
         results = list(pipeline.generate_from_tokens(str(unit["phonemes"]), voice=voice, speed=speed))
         if len(results) != 1 or results[0].audio is None:
             raise RuntimeError(f"Kokoro returned {len(results)} results for {unit['address']}")
@@ -1228,9 +1555,23 @@ def execute_run(
 def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
-    render = subparsers.add_parser("render", help="render or resume an EPUB")
-    render.add_argument("epub", type=Path)
-    render.add_argument("--chapters", required=True, help="inclusive range/list, for example 9:34 or 9,10")
+    render = subparsers.add_parser("render", help="render or resume an EPUB or PDF")
+    render.add_argument("source", type=Path, help="EPUB or PDF")
+    scope = render.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--chapters", help="one chapter per source section, for example 9:34 or 9,10")
+    scope.add_argument(
+        "--chapter-map",
+        type=Path,
+        help='JSON groups of sections into chapters: [{"title": "Foreword", "sections": "2:4"}]',
+    )
+    render.add_argument("--title", default=None, help="override the book title")
+    render.add_argument("--author", default=None, help="override the book author")
+    render.add_argument(
+        "--hyphenated-numbers",
+        choices=["range", "separate"],
+        default="range",
+        help="how to speak 10-9: 'ten to nine' (range) or 'ten nine' (separate, for card ranks)",
+    )
     render.add_argument("--engine", choices=["kokoro"], default="kokoro")
     render.add_argument("--voice", default="bm_george")
     render.add_argument("--lang", default="b", help="Kokoro language code")
@@ -1240,6 +1581,13 @@ def build_argument_parser() -> argparse.ArgumentParser:
         help="espeak-ng voice override for the G2P, e.g. es-419 for Latin American Spanish",
     )
     render.add_argument("--speed", type=float, default=1.0)
+    render.add_argument(
+        "--paragraph-voice",
+        action="append",
+        default=[],
+        metavar="LANG=VOICE[:ESPEAK]",
+        help="voice for EPUB paragraphs marked lang=LANG, e.g. es=ef_dora:es-419; the voice prefix sets the Kokoro language",
+    )
     render.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     render.add_argument("--repo-id", default="hexgrad/Kokoro-82M")
     render.add_argument("--runs-dir", type=Path, default=Path("out/work/runs"))
@@ -1258,15 +1606,30 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("--speed must be positive")
     if args.max_attempts < 1:
         raise ValueError("--max-attempts must be at least one")
-    selected = parse_chapters(args.chapters)
+    groups = (
+        [{"title": None, "sections": [index]} for index in parse_chapters(args.chapters)]
+        if args.chapters
+        else parse_chapter_map(args.chapter_map)
+    )
     engine = kokoro_identity(
         args.repo_id, args.voice, args.lang, args.speed, args.device, args.espeak_language
     )
+    paragraph_voices: dict[str, Json] = {}
+    for specification in args.paragraph_voice:
+        match = re.fullmatch(r"([a-z]{2,3})=([a-z][a-z]_[a-z]+)(?::([A-Za-z0-9-]+))?", specification)
+        if not match or match.group(1) in paragraph_voices:
+            raise ValueError(f"--paragraph-voice expects one LANG=VOICE[:ESPEAK] per language, got {specification!r}")
+        tag, voice, espeak = match.groups()
+        paragraph_voices[tag] = kokoro_identity(args.repo_id, voice, voice[0], args.speed, args.device, espeak)
     plan, cover_bytes = build_plan(
-        args.epub,
-        selected,
+        args.source,
+        groups,
         engine,
         include_spoken_titles=not args.no_title,
+        hyphenated_numbers=args.hyphenated_numbers,
+        title=args.title,
+        author=args.author,
+        paragraph_voices=paragraph_voices,
     )
     runs_dir = args.runs_dir.resolve()
     run_dir = ensure_plan(runs_dir, plan, cover_bytes)
@@ -1277,7 +1640,7 @@ def main(argv: list[str] | None = None) -> int:
     execute_run(
         plan,
         run_dir,
-        make_kokoro_synthesizer(engine),
+        make_kokoro_synthesizer(engine, list(paragraph_voices.values())),
         output.resolve(),
         max_attempts=args.max_attempts,
     )

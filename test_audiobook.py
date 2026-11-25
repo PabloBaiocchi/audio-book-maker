@@ -227,5 +227,80 @@ class ResumableRenderTest(unittest.TestCase):
             self.assertEqual([], metadata_calls)
 
 
+def write_one_chapter_epub(path: Path, title: str, body: str) -> None:
+    from ebooklib import epub
+
+    book = epub.EpubBook()
+    book.set_identifier(path.stem)
+    book.set_title(path.stem)
+    book.set_language("en")
+    chapter = epub.EpubHtml(title=title, file_name="chapter-1.xhtml", lang="en")
+    chapter.content = f"<html><body>\n<h1>{title}</h1>\n{body}\n</body></html>"
+    book.add_item(chapter)
+    book.toc = [chapter]
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", chapter]
+    epub.write_epub(str(path), book)
+
+
+class EpubExtractionTest(unittest.TestCase):
+    def test_heading_is_its_own_paragraph(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "heading-test.epub"
+            write_one_chapter_epub(
+                path,
+                "Chapter 1: A Brief Childhood",
+                "<p>Where has my old neighbourhood gone?</p>\n"
+                "<h2>Tinta roja (tango)</h2>\n<p>Founded in 1802, the town of Lobos grew.</p>",
+            )
+            sections = audiobook.epub_source(path)["sections"]
+        text = next(section["text"] for section in sections if section["title"] == "Chapter 1: A Brief Childhood")
+        self.assertEqual(
+            [
+                "Chapter 1: A Brief Childhood",
+                "Where has my old neighbourhood gone?",
+                "Tinta roja (tango)",
+                "Founded in 1802, the town of Lobos grew.",
+            ],
+            [paragraph.strip() for paragraph in text.split("\n\n") if paragraph.strip()],
+        )
+
+    def test_lang_paragraph_is_read_by_its_paragraph_voice(self) -> None:
+        narrator = {"name": "kokoro", "repo_id": "hexgrad/Kokoro-82M", "voice": "bm_george", "language": "b"}
+        spanish = {**narrator, "voice": "ef_dora", "language": "e", "espeak_language": "es-419"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lang-test.epub"
+            write_one_chapter_epub(
+                path,
+                "Chapter 1",
+                '<p lang="es" xml:lang="es">Dónde estará mi arrabal?</p>\n'
+                "<p>Founded in 1802, the town of Lobos grew.</p>",
+            )
+            sections = audiobook.epub_source(path)["sections"]
+            index = next(i for i, section in enumerate(sections) if section["title"] == "Chapter 1")
+            plan, _ = audiobook.build_plan(
+                path,
+                [{"title": None, "sections": [index]}],
+                narrator,
+                include_spoken_titles=False,
+                paragraph_voices={"es": spanish},
+            )
+        paragraphs = plan["chapters"][0]["paragraphs"]
+        self.assertEqual(
+            [
+                ("Chapter 1", None),
+                ("Dónde estará mi arrabal?", "ef_dora"),
+                ("Founded in 1802, the town of Lobos grew.", None),
+            ],
+            [(paragraph["raw_text"], paragraph.get("voice")) for paragraph in paragraphs],
+        )
+        units = {unit["dependency_sha256"]: unit for unit in plan["units"]}
+        spanish_unit = units[paragraphs[1]["unit_sha256s"][0]]
+        self.assertEqual("ef_dora", spanish_unit["voice"])
+        # Spanish G2P with seseo, not English letter-to-sound rules.
+        self.assertIn("dˈonde", spanish_unit["phonemes"])
+        self.assertNotIn("\ue000", plan["chapters"][0]["extracted_text"])
+
+
 if __name__ == "__main__":
     unittest.main()
