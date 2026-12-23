@@ -329,10 +329,46 @@ def apply_espeak_override(engine: Json) -> None:
     kokoro_pipeline.LANG_CODES[str(engine["language"])] = str(override)
 
 
-def normalize_text(text: str, settings: Json) -> str:
-    from abogen.kokoro_text_normalization import normalize_for_pipeline
+# abogen 1.3.1 speaks a paragraph twice from an unclosed opening quote to its
+# end: the scan for the closing mark appends the remainder and breaks without
+# consuming it, so the tail block appends it again. Multi-paragraph quotations
+# leave every paragraph but the last unclosed, so whole speeches were doubled.
+# Fixed on abogen main (#196) but unreleased; drop this once a release ships it.
+# The patch changes normalized text, so it is named in the plan's extraction.
+NORMALIZER_PATCHES = ["abogen-196-unclosed-quote"]
 
-    return normalize_for_pipeline(text, settings=settings)
+
+def normalize_all_caps_quotes(text: str) -> str:
+    from abogen import kokoro_text_normalization as abogen_normalization
+
+    builder: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        closing = abogen_normalization._QUOTE_PAIRS.get(char)
+        if not closing:
+            builder.append(char)
+            index += 1
+            continue
+        cursor = text.find(closing, index + 1)
+        if cursor < 0:
+            break
+        body = text[index + 1 : cursor]
+        if abogen_normalization._should_normalize_caps_segment(body):
+            builder.append(char + abogen_normalization._normalize_caps_segment(body) + closing)
+        else:
+            builder.append(text[index : cursor + 1])
+        index = cursor + 1
+    builder.append(text[index:])
+    return "".join(builder)
+
+
+def normalize_text(text: str, settings: Json) -> str:
+    from abogen import kokoro_text_normalization as abogen_normalization
+
+    abogen_normalization._normalize_all_caps_quotes = normalize_all_caps_quotes
+    return abogen_normalization.normalize_for_pipeline(text, settings=settings)
 
 
 def kokoro_identity(
@@ -826,6 +862,7 @@ def build_plan(
         "extraction": {
             **dict(source["extraction"]),
             "normalizer": "abogen.kokoro_text_normalization.normalize_for_pipeline",
+            "normalizer_patches": NORMALIZER_PATCHES,
             "normalization_settings": effective_normalization,
             "spacy_model": os.environ.get("ABOGEN_SPACY_MODEL", "en_core_web_sm"),
             "segmenter": SEGMENTER_VERSION,
