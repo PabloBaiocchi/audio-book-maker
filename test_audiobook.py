@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import copy
+import http.server
+import json
 import multiprocessing
 import os
 import tempfile
+import threading
 import time
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -334,6 +340,137 @@ class EpubExtractionTest(unittest.TestCase):
             ],
             spoken,
         )
+
+
+class FakeElevenLabs:
+    """A local stand-in for the text-to-speech endpoint: records requests, answers PCM or an error."""
+
+    def __init__(self, status: int = 200) -> None:
+        self.requests: list[dict[str, object]] = []
+        owner = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                owner.requests.append({"path": self.path, "key": self.headers["xi-api-key"], "body": body})
+                if status != 200:
+                    payload = b'{"detail":{"status":"voice_not_found"}}'
+                    self.send_response(status)
+                else:
+                    # A deterministic tone whose length depends on the text.
+                    frames = 600 + 10 * len(body["text"])
+                    payload = (np.sin(np.arange(frames) * 0.05) * 8_000).astype("<i2").tobytes()
+                    self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class ElevenLabsTest(unittest.TestCase):
+    engine = audiobook.elevenlabs_identity("eleven_v4_turbo", "narratorVoice", "b", 1.0)
+
+    def plan_for(self, directory: Path, body: str, **options: object) -> dict[str, object]:
+        path = directory / "eleven-test.epub"
+        write_one_chapter_epub(path, "Chapter 1: Home", body)
+        sections = audiobook.epub_source(path)["sections"]
+        index = next(i for i, section in enumerate(sections) if section["title"] == "Chapter 1: Home")
+        plan, _ = audiobook.build_plan(path, [{"title": None, "sections": [index]}], self.engine, **options)
+        return plan
+
+    def test_long_paragraph_is_split_at_sentences_with_context(self) -> None:
+        sentence = "The village sat below the mountains, and every spring the river rose over the fields. "
+        long_paragraph = sentence * 40
+        with tempfile.TemporaryDirectory() as directory:
+            plan = self.plan_for(
+                Path(directory),
+                f"<p>{long_paragraph}</p>\n<p>Short one.</p>",
+                include_spoken_titles=True,
+            )
+        units = plan["units"]
+        self.assertTrue(all("phonemes" not in unit for unit in units))
+        self.assertEqual("sentences-v1", plan["extraction"]["segmenter"])
+        self.assertEqual("title", units[0]["role"])
+        paragraph = plan["chapters"][0]["paragraphs"][1]
+        by_hash = {unit["dependency_sha256"]: unit for unit in units}
+        pieces = [by_hash[sha] for sha in paragraph["unit_sha256s"]]
+        self.assertEqual(2, len(pieces))
+        self.assertTrue(all(len(piece["text"]) <= audiobook.ELEVENLABS_MAX_UNIT_CHARACTERS for piece in pieces))
+        self.assertTrue(all(piece["text"].endswith("fields.") for piece in pieces))
+        self.assertEqual(paragraph["normalized_text"].split(), " ".join(p["text"] for p in pieces).split())
+        self.assertEqual((None, pieces[1]["text"]), (pieces[0]["previous_text"], pieces[0]["next_text"]))
+        self.assertEqual((pieces[0]["text"], None), (pieces[1]["previous_text"], pieces[1]["next_text"]))
+        # The chapter gap follows only the paragraph's last piece.
+        gaps = {event["unit_sha256"]: event["gap_frames_after"] for event in plan["chapters"][0]["assembly"]}
+        self.assertEqual([0, audiobook.PARAGRAPH_GAP_FRAMES], [gaps[p["dependency_sha256"]] for p in pieces])
+
+    def test_word_longer_than_limit_is_cut(self) -> None:
+        self.assertEqual(["abcdef", "ghij", "k. Ok."], audiobook.pack_sentences("abcdefghij k. Ok.", 6))
+
+    def test_render_posts_text_and_packages_pcm(self) -> None:
+        server = FakeElevenLabs()
+        self.addCleanup(server.close)
+        spanish = {**self.engine, "voice": "spanishVoice", "language": "e"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = self.plan_for(
+                root,
+                '<p>Founded in 1915, the town grew.</p>\n<p lang="es" xml:lang="es">Dónde estará mi arrabal?</p>',
+                include_spoken_titles=False,
+                paragraph_voices={"es": spanish},
+            )
+            run_dir = audiobook.ensure_plan(root / "runs", plan, None)
+            synthesize = audiobook.make_elevenlabs_synthesizer(
+                self.engine, [spanish], api_key="test-key", base_url=server.url
+            )
+            output = root / "book.m4b"
+            with redirect_stdout(StringIO()):
+                audiobook.execute_run(plan, run_dir, synthesize, output)
+            probe = audiobook.probe_json(output)
+
+        voices = [request["path"].split("?")[0].rsplit("/", 1)[1] for request in server.requests]
+        self.assertEqual(["narratorVoice", "narratorVoice", "spanishVoice"], voices)
+        self.assertTrue(all(r["path"].endswith("?output_format=pcm_24000") for r in server.requests))
+        self.assertEqual({"test-key"}, {request["key"] for request in server.requests})
+        self.assertEqual(
+            {"text": plan["units"][1]["text"], "model_id": "eleven_v4_turbo", "seed": 0},
+            server.requests[1]["body"],
+        )
+        self.assertIn("Founded in", plan["units"][1]["text"])
+        self.assertNotIn("test-key", json.dumps(plan))
+        self.assertEqual(["Chapter 1: Home"], [chapter["tags"]["title"] for chapter in probe["chapters"]])
+        texts = [unit["text"] for unit in plan["units"]]
+        expected_frames = sum(600 + 10 * len(text) for text in texts) + len(texts) * audiobook.PARAGRAPH_GAP_FRAMES
+        self.assertAlmostEqual(expected_frames / audiobook.SAMPLE_RATE, float(probe["format"]["duration"]), delta=0.05)
+
+    def test_client_error_names_status_and_unit(self) -> None:
+        server = FakeElevenLabs(status=404)
+        self.addCleanup(server.close)
+        synthesize = audiobook.make_elevenlabs_synthesizer(self.engine, api_key="test-key", base_url=server.url)
+        with mock.patch.object(audiobook.time, "sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 404 for ch0000/p0000/s0000: .*voice_not_found"):
+                synthesize({"address": "ch0000/p0000/s0000", "text": "Hello."})
+        sleep.assert_not_called()
+
+    def test_missing_key_fails_before_planning(self) -> None:
+        environment = {key: value for key, value in os.environ.items() if key != "ELEVENLABS_API_KEY"}
+        with mock.patch.dict(os.environ, environment, clear=True):
+            with self.assertRaisesRegex(SystemExit, "ELEVENLABS_API_KEY"):
+                audiobook.main(["render", "missing.epub", "--chapters", "1", "--engine", "elevenlabs"])
+
+    def test_kokoro_remains_the_default_engine(self) -> None:
+        args = audiobook.build_argument_parser().parse_args(["render", "book.epub", "--chapters", "1"])
+        self.assertEqual(("kokoro", None), (args.engine, args.voice))
 
 
 if __name__ == "__main__":
