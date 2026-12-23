@@ -1,0 +1,14 @@
+services:
+  audiobook:
+    build: .
+    image: audio-book-maker
+    working_dir: /app
+    volumes:
+      - .:/app
+      - hf-cache:/cache/huggingface
+    environment:
+      # Passed through only when set on the host; ElevenLabs stays opt-in.
+      - ELEVENLABS_API_KEY
+
+volumes:
+  hf-cache:
