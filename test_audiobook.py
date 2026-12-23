@@ -301,6 +301,40 @@ class EpubExtractionTest(unittest.TestCase):
         self.assertIn("dˈonde", spanish_unit["phonemes"])
         self.assertNotIn("\ue000", plan["chapters"][0]["extracted_text"])
 
+    def test_unclosed_quote_is_spoken_once(self) -> None:
+        # A multi-paragraph quotation closes only its last paragraph.
+        narrator = {"name": "kokoro", "repo_id": "hexgrad/Kokoro-82M", "voice": "bm_george", "language": "b"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "quote-test.epub"
+            write_one_chapter_epub(
+                path,
+                "Chapter 1",
+                "<p>He said “I see one-third of a nation ill-housed.</p>\n"
+                "<p>“It is not in despair that I paint you that picture.”</p>\n"
+                "<p>The crowd roared “WE WANT ROOSEVELT” for an hour.</p>",
+            )
+            sections = audiobook.epub_source(path)["sections"]
+            index = next(i for i, section in enumerate(sections) if section["title"] == "Chapter 1")
+            plan, _ = audiobook.build_plan(
+                path,
+                [{"title": None, "sections": [index]}],
+                narrator,
+                include_spoken_titles=False,
+            )
+        units = {unit["dependency_sha256"]: unit for unit in plan["units"]}
+        spoken = [
+            " ".join(units[sha]["text"] for sha in paragraph["unit_sha256s"])
+            for paragraph in plan["chapters"][0]["paragraphs"][1:]
+        ]
+        self.assertEqual(
+            [
+                "He said “I see one-third of a nation ill-housed.",
+                "“It is not in despair that I paint you that picture.”",
+                "The crowd roared “We want roosevelt” for an hour.",
+            ],
+            spoken,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

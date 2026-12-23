@@ -27,6 +27,9 @@ ffprobe
 ```
 
 The implemented engine is Kokoro with mono 24 kHz float-WAV checkpoints and a single final AAC encode.
+
+abogen 1.3.1's caps-quote normalizer speaks everything after an unclosed opening quote twice, so every paragraph of a multi-paragraph quotation but the last was doubled. `audiobook.py` replaces that function (`normalize_all_caps_quotes`) and names the patch in the plan's `extraction.normalizer_patches`. Remove both once an abogen release includes upstream fix #196.
+
 ## Output layout
 
 ```text
