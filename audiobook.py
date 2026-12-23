@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Resumable EPUB/PDF-to-M4B rendering with atomic Kokoro checkpoints."""
+"""Resumable EPUB/PDF-to-M4B rendering with atomic checkpoints, via Kokoro or ElevenLabs."""
 
 from __future__ import annotations
 
@@ -14,7 +14,11 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Callable, Iterator
@@ -32,6 +36,23 @@ PLAN_SCHEMA_VERSION = 2
 UNIT_SCHEMA_VERSION = 1
 MARKER_SCHEMA_VERSION = 1
 SEGMENTER_VERSION = "kokoro-phonemes-v1"
+# ElevenLabs takes text, not phonemes: a paragraph is one request unless it is
+# longer than the limit, in which case it is split at sentence ends. The limit
+# sits well under every model's per-request cap and keeps one request short
+# enough that a regeneration does not redo much audio.
+ELEVENLABS_SEGMENTER_VERSION = "sentences-v1"
+ELEVENLABS_MAX_UNIT_CHARACTERS = 2_000
+ELEVENLABS_API = "https://api.elevenlabs.io"
+ELEVENLABS_DEFAULT_MODEL = "eleven_v4_turbo"
+ELEVENLABS_DEFAULT_VOICE = "JBFqnCBsd6RMkjVDRZzb"  # George, premade British narrator
+# Raw 16-bit PCM at the pipeline rate: no resampling, no lossy decode.
+ELEVENLABS_OUTPUT_FORMAT = f"pcm_{SAMPLE_RATE}"
+# Best-effort deterministic sampling, so a regenerated unit keeps its delivery.
+ELEVENLABS_SEED = 0
+ELEVENLABS_SPEED_RANGE = (0.7, 1.2)
+# An ElevenLabs paragraph voice still has its text normalized per Kokoro
+# language code; the EPUB lang tag names that language.
+KOKORO_LANGUAGE_BY_TAG = {"en": "a", "es": "e", "fr": "f", "hi": "h", "it": "i", "ja": "j", "pt": "p", "zh": "z"}
 PDF_EXTRACTOR_VERSION = "pymupdf-line-fit-v1"
 AAC_OPTIONS = ["-c:a", "aac", "-q:a", "2", "-movflags", "+faststart"]
 
@@ -411,6 +432,23 @@ def kokoro_identity(
     return identity
 
 
+def elevenlabs_identity(model_id: str, voice: str, language: str, speed: float) -> Json:
+    """Everything that shapes ElevenLabs audio; the API key is deliberately absent."""
+    low, high = ELEVENLABS_SPEED_RANGE
+    if not low <= speed <= high:
+        raise ValueError(f"ElevenLabs --speed must be within {low}-{high}, got {speed}")
+    return {
+        "name": "elevenlabs",
+        "model_id": model_id,
+        "voice": voice,
+        # Selects text normalization and the spoken chapter word, as for Kokoro.
+        "language": language,
+        "speed": speed,
+        "output_format": ELEVENLABS_OUTPUT_FORMAT,
+        "seed": ELEVENLABS_SEED,
+    }
+
+
 def extract_cover(parser: object) -> tuple[Json | None, bytes | None]:
     import ebooklib
 
@@ -435,6 +473,12 @@ def extract_cover(parser: object) -> tuple[Json | None, bytes | None]:
     }, content
 
 
+def unit_address(chapter_index: int, role: str, paragraph_index: int | None, segment_index: int) -> str:
+    if role == "title":
+        return f"ch{chapter_index:04d}/title/s{segment_index:04d}"
+    return f"ch{chapter_index:04d}/p{paragraph_index:04d}/s{segment_index:04d}"
+
+
 def freeze_units(
     quiet_pipeline: object,
     normalized: str,
@@ -448,11 +492,7 @@ def freeze_units(
         phonemes = str(result.phonemes or "")
         if not phonemes:
             continue
-        address = (
-            f"ch{chapter_index:04d}/title/s{segment_index:04d}"
-            if role == "title"
-            else f"ch{chapter_index:04d}/p{paragraph_index:04d}/s{segment_index:04d}"
-        )
+        address = unit_address(chapter_index, role, paragraph_index, segment_index)
         dependency = {
             "schema_version": UNIT_SCHEMA_VERSION,
             "engine": engine,
@@ -469,6 +509,110 @@ def freeze_units(
                 "segment_index": segment_index,
                 "text": str(result.graphemes),
                 "phonemes": phonemes,
+                "dependency_sha256": sha256_value(dependency),
+            }
+        )
+    return frozen
+
+
+# A sentence ends at terminal punctuation, any closing quotes or brackets, and
+# whitespace.
+SENTENCE_BREAK_RX = re.compile("[.!?\u2026]+[\"')\\]\u2019\u201d]*\\s+")
+
+
+def split_sentences(text: str) -> list[str]:
+    sentences: list[str] = []
+    start = 0
+    for match in SENTENCE_BREAK_RX.finditer(text):
+        sentences.append(text[start : match.end()].strip())
+        start = match.end()
+    sentences.append(text[start:].strip())
+    return [sentence for sentence in sentences if sentence]
+
+
+def split_words(text: str, limit: int) -> list[str]:
+    """An over-long sentence, cut between words; a word over the limit is cut hard."""
+    pieces: list[str] = []
+    current = ""
+    for word in text.split():
+        while len(word) > limit:
+            if current:
+                pieces.append(current)
+                current = ""
+            pieces.append(word[:limit])
+            word = word[limit:]
+        candidate = f"{current} {word}" if current else word
+        if len(candidate) <= limit:
+            current = candidate
+        else:
+            pieces.append(current)
+            current = word
+    if current:
+        pieces.append(current)
+    return pieces
+
+
+def pack_sentences(text: str, limit: int) -> list[str]:
+    """Whole sentences packed greedily into segments of at most limit characters."""
+    pieces: list[str] = []
+    for sentence in split_sentences(text):
+        pieces.extend([sentence] if len(sentence) <= limit else split_words(sentence, limit))
+    segments: list[str] = []
+    current = ""
+    for piece in pieces:
+        candidate = f"{current} {piece}" if current else piece
+        if len(candidate) <= limit:
+            current = candidate
+        else:
+            segments.append(current)
+            current = piece
+    if current:
+        segments.append(current)
+    return segments
+
+
+def freeze_text_units(
+    normalized: str,
+    chapter_index: int,
+    role: str,
+    paragraph_index: int | None,
+    engine: Json,
+) -> list[Json]:
+    """Text units for an engine that reads text, with in-paragraph context.
+
+    The neighbouring segments of the same paragraph go with each request so the
+    delivery carries across a split; they shape the audio, so they are part of
+    the dependency. A segment with nothing to pronounce is dropped, as Kokoro
+    drops a segment without phonemes.
+    """
+    segments = [
+        segment
+        for line in re.split(r"\n+", normalized)
+        for segment in pack_sentences(line.strip(), ELEVENLABS_MAX_UNIT_CHARACTERS)
+        if any(character.isalnum() for character in segment)
+    ]
+    frozen: list[Json] = []
+    for segment_index, text in enumerate(segments):
+        previous_text = segments[segment_index - 1] if segment_index else None
+        next_text = segments[segment_index + 1] if segment_index + 1 < len(segments) else None
+        dependency = {
+            "schema_version": UNIT_SCHEMA_VERSION,
+            "engine": engine,
+            "role": role,
+            "text": text,
+            "previous_text": previous_text,
+            "next_text": next_text,
+            "sample_rate": SAMPLE_RATE,
+        }
+        frozen.append(
+            {
+                "address": unit_address(chapter_index, role, paragraph_index, segment_index),
+                "role": role,
+                "paragraph_index": paragraph_index,
+                "segment_index": segment_index,
+                "text": text,
+                "previous_text": previous_text,
+                "next_text": next_text,
                 "dependency_sha256": sha256_value(dependency),
             }
         )
@@ -727,7 +871,10 @@ def build_plan(
 ) -> tuple[Json, bytes | None]:
     from abogen.chunking import chunk_text
     from abogen.utils import calculate_text_length
-    from kokoro import KPipeline
+
+    kokoro_engine = engine["name"] == "kokoro"
+    if kokoro_engine:
+        from kokoro import KPipeline
 
     source_path = source_path.resolve()
     source = load_source(source_path)
@@ -739,7 +886,8 @@ def build_plan(
 
     metadata = dict(source["metadata"])
     language = str(engine["language"])
-    apply_espeak_override(engine)
+    if kokoro_engine:
+        apply_espeak_override(engine)
     effective_normalization = normalization_settings(language)
 
     def prepare(text: str, voice_engine: Json) -> str:
@@ -748,7 +896,7 @@ def build_plan(
             return separate_hyphenated_numbers(prepared)
         return prepared
 
-    quiet = KPipeline(lang_code=language, repo_id=str(engine["repo_id"]), model=False)
+    quiet = KPipeline(lang_code=language, repo_id=str(engine["repo_id"]), model=False) if kokoro_engine else None
     # Kokoro keeps one espeak voice per language code, so a paragraph voice
     # may share the narrator's language only with the same espeak override.
     paragraph_voices = dict(paragraph_voices or {})
@@ -756,15 +904,29 @@ def build_plan(
     voices: dict[str, tuple[Json, object, Json]] = {}
     for tag, voice_engine in sorted(paragraph_voices.items()):
         voice_language = str(voice_engine["language"])
-        espeak = voice_engine.get("espeak_language")
-        if espeak_by_language.setdefault(voice_language, espeak) != espeak:
-            raise ValueError(f"paragraph voice '{tag}' needs another espeak voice for Kokoro language '{voice_language}'")
-        apply_espeak_override(voice_engine)
-        voices[tag] = (
-            voice_engine,
-            KPipeline(lang_code=voice_language, repo_id=str(voice_engine["repo_id"]), model=False),
-            normalization_settings(voice_language),
-        )
+        voice_quiet = None
+        if kokoro_engine:
+            espeak = voice_engine.get("espeak_language")
+            if espeak_by_language.setdefault(voice_language, espeak) != espeak:
+                raise ValueError(
+                    f"paragraph voice '{tag}' needs another espeak voice for Kokoro language '{voice_language}'"
+                )
+            apply_espeak_override(voice_engine)
+            voice_quiet = KPipeline(lang_code=voice_language, repo_id=str(voice_engine["repo_id"]), model=False)
+        voices[tag] = (voice_engine, voice_quiet, normalization_settings(voice_language))
+
+    def segment(
+        normalized: str,
+        chapter_index: int,
+        role: str,
+        paragraph_index: int | None,
+        voice_engine: Json,
+        voice_quiet: object,
+    ) -> list[Json]:
+        if kokoro_engine:
+            return freeze_units(voice_quiet, normalized, chapter_index, role, paragraph_index, voice_engine)
+        return freeze_text_units(normalized, chapter_index, role, paragraph_index, voice_engine)
+
     chapters: list[Json] = []
     units: list[Json] = []
 
@@ -788,7 +950,7 @@ def build_plan(
         if include_spoken_titles:
             spoken = prepare(spoken_title(chapter_title, language), engine)
             normalized_title = normalize_text(spoken, effective_normalization)
-            title_units = freeze_units(quiet, normalized_title, index, "title", None, engine)
+            title_units = segment(normalized_title, index, "title", None, engine, quiet)
             units.extend(title_units)
             for position, unit in enumerate(title_units):
                 events.append(
@@ -812,7 +974,7 @@ def build_plan(
                 tags[0] if tags else "", (engine, quiet, effective_normalization)
             )
             normalized = normalize_text(prepare(raw, voice_engine), voice_normalization)
-            paragraph_units = freeze_units(voice_quiet, normalized, index, "body", paragraph_index, voice_engine)
+            paragraph_units = segment(normalized, index, "body", paragraph_index, voice_engine, voice_quiet)
             record: Json = {
                 "index": paragraph_index,
                 "raw_text": raw,
@@ -865,8 +1027,9 @@ def build_plan(
             "normalizer_patches": NORMALIZER_PATCHES,
             "normalization_settings": effective_normalization,
             "spacy_model": os.environ.get("ABOGEN_SPACY_MODEL", "en_core_web_sm"),
-            "segmenter": SEGMENTER_VERSION,
+            "segmenter": SEGMENTER_VERSION if kokoro_engine else ELEVENLABS_SEGMENTER_VERSION,
             "split_pattern": "\\n+",
+            **({} if kokoro_engine else {"max_unit_characters": ELEVENLABS_MAX_UNIT_CHARACTERS}),
             "hyphenated_numbers": hyphenated_numbers,
             **(
                 {"prenormalizer": f"audiobook.{LANGUAGE_PRENORMALIZERS[language].__name__}"}
@@ -1572,6 +1735,52 @@ def make_kokoro_synthesizer(engine: Json, paragraph_engines: list[Json] | None =
     return synthesize
 
 
+def make_elevenlabs_synthesizer(
+    engine: Json,
+    paragraph_engines: list[Json] | None = None,
+    *,
+    api_key: str,
+    base_url: str = ELEVENLABS_API,
+) -> Synthesizer:
+    """One model and speed; the narrator voice, or the paragraph voice a unit names."""
+    shared = ("model_id", "speed", "output_format", "seed")
+    for other in paragraph_engines or []:
+        if any(other[key] != engine[key] for key in shared):
+            raise ValueError(f"paragraph voice {other['voice']} needs another ElevenLabs model or speed than the narrator")
+    narrator = str(engine["voice"])
+    speed = float(engine["speed"])
+    query = urllib.parse.urlencode({"output_format": str(engine["output_format"])})
+
+    def synthesize(unit: Json) -> np.ndarray:
+        voice = urllib.parse.quote(str(unit.get("voice", narrator)), safe="")
+        body: Json = {"text": str(unit["text"]), "model_id": str(engine["model_id"]), "seed": int(engine["seed"])}
+        for key in ("previous_text", "next_text"):
+            if unit.get(key):
+                body[key] = str(unit[key])
+        if speed != 1.0:
+            body["voice_settings"] = {"speed": speed}
+        request = urllib.request.Request(
+            f"{base_url}/v1/text-to-speech/{voice}?{query}",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"xi-api-key": api_key, "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=300) as response:
+                pcm = response.read()
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", errors="replace")[:500]
+            # Rate limits and server errors clear up; back off before the retry.
+            if error.code == 429 or error.code >= 500:
+                time.sleep(float(error.headers.get("Retry-After") or 5))
+            raise RuntimeError(f"ElevenLabs HTTP {error.code} for {unit['address']}: {detail}") from None
+        if len(pcm) % 2:
+            raise RuntimeError(f"ElevenLabs returned {len(pcm)} bytes, not 16-bit PCM, for {unit['address']}")
+        return np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+
+    return synthesize
+
+
 def execute_run(
     plan: Json,
     run_dir: Path,
@@ -1609,9 +1818,27 @@ def build_argument_parser() -> argparse.ArgumentParser:
         default="range",
         help="how to speak 10-9: 'ten to nine' (range) or 'ten nine' (separate, for card ranks)",
     )
-    render.add_argument("--engine", choices=["kokoro"], default="kokoro")
-    render.add_argument("--voice", default="bm_george")
-    render.add_argument("--lang", default="b", help="Kokoro language code")
+    render.add_argument(
+        "--engine",
+        choices=["kokoro", "elevenlabs"],
+        default="kokoro",
+        help="kokoro renders locally; elevenlabs calls the ElevenLabs API and needs ELEVENLABS_API_KEY",
+    )
+    render.add_argument(
+        "--voice",
+        default=None,
+        help=f"Kokoro voice name (default bm_george) or ElevenLabs voice ID (default {ELEVENLABS_DEFAULT_VOICE}, George)",
+    )
+    render.add_argument(
+        "--elevenlabs-model",
+        default=ELEVENLABS_DEFAULT_MODEL,
+        help="ElevenLabs model ID, for example eleven_v4_turbo or eleven_v4",
+    )
+    render.add_argument(
+        "--lang",
+        default="b",
+        help="Kokoro language code; with either engine it also selects text normalization and the spoken chapter word",
+    )
     render.add_argument(
         "--espeak-language",
         default=None,
@@ -1623,10 +1850,13 @@ def build_argument_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="LANG=VOICE[:ESPEAK]",
-        help="voice for EPUB paragraphs marked lang=LANG, e.g. es=ef_dora:es-419; the voice prefix sets the Kokoro language",
+        help=(
+            "voice for EPUB paragraphs marked lang=LANG, e.g. es=ef_dora:es-419; the voice prefix sets the Kokoro "
+            "language. With elevenlabs: LANG=VOICE_ID"
+        ),
     )
-    render.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
-    render.add_argument("--repo-id", default="hexgrad/Kokoro-82M")
+    render.add_argument("--device", choices=["cpu", "cuda"], default="cpu", help="Kokoro only")
+    render.add_argument("--repo-id", default="hexgrad/Kokoro-82M", help="Kokoro only")
     render.add_argument("--runs-dir", type=Path, default=Path("out/work/runs"))
     render.add_argument("--output", type=Path)
     render.add_argument("--no-title", action="store_true", help="do not speak chapter titles")
@@ -1648,16 +1878,37 @@ def main(argv: list[str] | None = None) -> int:
         if args.chapters
         else parse_chapter_map(args.chapter_map)
     )
-    engine = kokoro_identity(
-        args.repo_id, args.voice, args.lang, args.speed, args.device, args.espeak_language
-    )
     paragraph_voices: dict[str, Json] = {}
-    for specification in args.paragraph_voice:
-        match = re.fullmatch(r"([a-z]{2,3})=([a-z][a-z]_[a-z]+)(?::([A-Za-z0-9-]+))?", specification)
-        if not match or match.group(1) in paragraph_voices:
-            raise ValueError(f"--paragraph-voice expects one LANG=VOICE[:ESPEAK] per language, got {specification!r}")
-        tag, voice, espeak = match.groups()
-        paragraph_voices[tag] = kokoro_identity(args.repo_id, voice, voice[0], args.speed, args.device, espeak)
+    if args.engine == "kokoro":
+        engine = kokoro_identity(
+            args.repo_id, args.voice or "bm_george", args.lang, args.speed, args.device, args.espeak_language
+        )
+        for specification in args.paragraph_voice:
+            match = re.fullmatch(r"([a-z]{2,3})=([a-z][a-z]_[a-z]+)(?::([A-Za-z0-9-]+))?", specification)
+            if not match or match.group(1) in paragraph_voices:
+                raise ValueError(
+                    f"--paragraph-voice expects one LANG=VOICE[:ESPEAK] per language, got {specification!r}"
+                )
+            tag, voice, espeak = match.groups()
+            paragraph_voices[tag] = kokoro_identity(args.repo_id, voice, voice[0], args.speed, args.device, espeak)
+    else:
+        # Checked before extraction so a missing key fails in seconds, not after planning.
+        api_key = os.environ.get("ELEVENLABS_API_KEY", "").strip()
+        if not api_key:
+            raise SystemExit("--engine elevenlabs needs ELEVENLABS_API_KEY in the environment")
+        if args.espeak_language:
+            raise ValueError("--espeak-language applies only to --engine kokoro")
+        engine = elevenlabs_identity(
+            args.elevenlabs_model, args.voice or ELEVENLABS_DEFAULT_VOICE, args.lang, args.speed
+        )
+        for specification in args.paragraph_voice:
+            match = re.fullmatch(r"([a-z]{2,3})=([A-Za-z0-9]+)", specification)
+            if not match or match.group(1) in paragraph_voices:
+                raise ValueError(f"--paragraph-voice expects one LANG=VOICE_ID per language, got {specification!r}")
+            tag, voice = match.groups()
+            if tag not in KOKORO_LANGUAGE_BY_TAG:
+                raise ValueError(f"--paragraph-voice language {tag!r} is not one of {sorted(KOKORO_LANGUAGE_BY_TAG)}")
+            paragraph_voices[tag] = {**engine, "voice": voice, "language": KOKORO_LANGUAGE_BY_TAG[tag]}
     plan, cover_bytes = build_plan(
         args.source,
         groups,
@@ -1671,16 +1922,17 @@ def main(argv: list[str] | None = None) -> int:
     runs_dir = args.runs_dir.resolve()
     run_dir = ensure_plan(runs_dir, plan, cover_bytes)
     book = dict(plan["book"])
-    output_stem = safe_filename(f"{book['title']} - {book['author']}")
+    # A default ElevenLabs output never replaces the Kokoro book of the same title.
+    engine_suffix = " - ElevenLabs" if args.engine == "elevenlabs" else ""
+    output_stem = safe_filename(f"{book['title']} - {book['author']}{engine_suffix}")
     output = args.output or (Path("out/books") / f"{output_stem}.m4b")
     print(f"PLAN {plan['plan_sha256']} ({len(plan['units'])} units, {len(plan['chapters'])} chapters)")
-    execute_run(
-        plan,
-        run_dir,
-        make_kokoro_synthesizer(engine, list(paragraph_voices.values())),
-        output.resolve(),
-        max_attempts=args.max_attempts,
+    synthesizer = (
+        make_kokoro_synthesizer(engine, list(paragraph_voices.values()))
+        if args.engine == "kokoro"
+        else make_elevenlabs_synthesizer(engine, list(paragraph_voices.values()), api_key=api_key)
     )
+    execute_run(plan, run_dir, synthesizer, output.resolve(), max_attempts=args.max_attempts)
     return 0
 
 

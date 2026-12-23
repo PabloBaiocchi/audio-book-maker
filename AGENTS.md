@@ -2,14 +2,15 @@
 
 ## Purpose
 
-Convert EPUB or PDF chapters into a chaptered M4B locally with Kokoro. Use `audiobook.py`; it checkpoints every synthesis unit, validates artifacts, and resumes safely after interruption.
+Convert EPUB or PDF chapters into a chaptered M4B, locally with Kokoro or, opt-in, through the ElevenLabs API. Use `audiobook.py`; it checkpoints every synthesis unit, validates artifacts, and resumes safely after interruption.
 
 ## Rules
 
-- Run Python through `.venv/bin/python`.
-- Use `audiobook.py` for Kokoro rendering. Never use `render_chapter.py` for a full book; it is an unsafe legacy comparison script.
+- Run Python through `.venv/bin/python`, or through the Docker image (see [Docker](#docker)).
+- Use `audiobook.py` for Kokoro and ElevenLabs rendering. Never use `render_chapter.py` for a full book; it is an unsafe legacy comparison script.
 - `render_chatterbox.py` is comparison-only. `audiobook.py` does not support Chatterbox.
-- Do not start a full-book render until the user has approved the engine, voice, chapter scope, and spoken-title choice.
+- Do not start a full-book render until the user has approved the engine, voice, chapter scope, and spoken-title choice. An ElevenLabs render is billed per character: state the character count and cost first.
+- Never write the ElevenLabs API key into a file the repository tracks, a plan, or a command echoed to the log. It is read from `ELEVENLABS_API_KEY` only.
 - Never delete `out/work/runs/` or its `_unit-cache` during recovery. Those files contain completed synthesis.
 - Resume by rerunning the exact command. Do not alter voice, language, speed, title behavior, model repository, device, or chapter order unless a new immutable plan is intended.
 - Never write directly over checkpoint files or published M4Bs. Let `audiobook.py` perform atomic publication.
@@ -26,9 +27,48 @@ ffmpeg
 ffprobe
 ```
 
-The implemented engine is Kokoro with mono 24 kHz float-WAV checkpoints and a single final AAC encode.
+Both engines write mono 24 kHz float-WAV checkpoints, followed by a single final AAC encode. Kokoro is the default engine.
+
+Install the pinned dependencies into `.venv` with `uv pip install --python .venv/bin/python -r requirements.txt`. `requirements.in` lists the top-level packages; regenerate `requirements.txt` from it with the command at its top.
 
 abogen 1.3.1's caps-quote normalizer speaks everything after an unclosed opening quote twice, so every paragraph of a multi-paragraph quotation but the last was doubled. `audiobook.py` replaces that function (`normalize_all_caps_quotes`) and names the patch in the plan's `extraction.normalizer_patches`. Remove both once an abogen release includes upstream fix #196.
+
+## Docker
+
+The image pins Python, every Python package (`requirements.txt`) and ffmpeg, so a host upgrade cannot break a render. The repository is mounted at `/app`, so `books/` and `out/` (checkpoints included) stay on the host; Kokoro weights persist in the `hf-cache` volume.
+
+```bash
+docker compose build
+docker compose run --rm audiobook render books/the-prince.epub --chapters 9 --no-title \
+  --runs-dir out/work/smoke-runs --output out/work/resume-smoke.m4b
+docker compose run --rm --entrypoint python audiobook -m unittest -v test_audiobook.py
+```
+
+Every `audiobook.py` argument works after `render`. Packaging records the ffmpeg version, so the first containerized run of an existing plan repackages the M4B once; committed units are reused.
+
+## ElevenLabs engine
+
+`--engine elevenlabs` sends text to the ElevenLabs text-to-speech API instead of rendering with Kokoro. It runs only when `ELEVENLABS_API_KEY` is set and stops before planning when it is not. Kokoro plans are unchanged by its presence.
+
+- `--voice` takes an ElevenLabs voice ID; the default is George (`JBFqnCBsd6RMkjVDRZzb`). Other premade narrators: Daniel `onwK4e9ZLuTAKqWW03F9`, Brian `nPczCjzI2devNBz1zQrb`, Adam `pNInz6obpgDQGcFmaJgB`, Eric `cjVigY5qzO86Huf0OWal`.
+- `--elevenlabs-model` defaults to `eleven_v4_turbo` (pay-as-you-go $0.04 per 1,000 characters at the time of writing); `eleven_v4` costs twice that for similar quality.
+- `--lang` still selects abogen's text normalization and the spoken chapter word. `--speed` must stay within 0.7–1.2. `--device`, `--repo-id` and `--espeak-language` are Kokoro-only.
+- `--paragraph-voice LANG=VOICE_ID` maps a marked language to another voice ID, for example `es=<voice id>`.
+- A unit is one paragraph, or, for a paragraph over 2,000 characters, whole sentences packed under that limit. The neighbouring pieces of the same paragraph go with each request as `previous_text`/`next_text`.
+- Audio arrives as raw 24 kHz 16-bit PCM, so nothing is resampled or decoded lossily. Requests use a fixed seed, but the API is not bit-reproducible: the committed unit WAV is the source of truth, and resume reuses it instead of paying again.
+- The default output name ends in ` - ElevenLabs`, so it never replaces the Kokoro book of the same title.
+
+```bash
+ELEVENLABS_API_KEY=... .venv/bin/python audiobook.py render \
+  books/the-prince.epub \
+  --chapters 9 \
+  --engine elevenlabs \
+  --voice JBFqnCBsd6RMkjVDRZzb \
+  --no-title \
+  --resume \
+  --runs-dir out/work/smoke-runs \
+  --output out/work/elevenlabs-smoke.m4b
+```
 
 ## Output layout
 
@@ -193,7 +233,7 @@ Run the behavioral recovery test:
 .venv/bin/python -m unittest -v test_audiobook.py
 ```
 
-The test hard-kills a spawned renderer during unit 4 of 5, verifies units 1–3 remain byte-identical, resumes only units 4–5, checks two exact chapter boundaries, confirms a third process performs zero synthesis, and verifies metadata-only plans import cached units.
+The test hard-kills a spawned renderer during unit 4 of 5, verifies units 1–3 remain byte-identical, resumes only units 4–5, checks two exact chapter boundaries, confirms a third process performs zero synthesis, and verifies metadata-only plans import cached units. The ElevenLabs tests run against a local HTTP stand-in and never call the paid API.
 
 ## Final media verification
 
